@@ -1,0 +1,269 @@
+\documentclass[11pt]{article}
+
+% --- geometry & encoding ---
+\usepackage[a4paper,margin=1in,headsep=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{textcomp}
+\usepackage{amssymb}
+
+% --- color (J&M navy / paper) ---
+\usepackage{xcolor}
+\definecolor{navy}{RGB}{28,60,116}
+\definecolor{gold}{RGB}{160,123,40}
+\definecolor{ink}{RGB}{22,35,63}
+\definecolor{rule}{RGB}{198,205,220}
+\definecolor{panel}{RGB}{244,241,234}
+\definecolor{good}{RGB}{40,110,80}
+\definecolor{bad}{RGB}{150,55,50}
+
+% --- structure ---
+\usepackage{titlesec}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{colorlinks=true,linkcolor=navy,urlcolor=navy,citecolor=navy}
+\usepackage{fancyhdr}
+
+% --- section styling ---
+\titleformat{\section}{\normalfont\large\bfseries\color{ink}}{\color{gold}\thesection}{0.7em}{}
+\titleformat{\subsection}{\normalfont\bfseries\color{navy}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.6em}{0.5em}
+
+% --- captions ---
+\captionsetup{font=small,labelfont={bf,color=navy},labelsep=period}
+
+% --- code listings ---
+\lstset{
+  basicstyle=\ttfamily\small\color{ink},
+  keywordstyle=\color{navy}\bfseries,
+  commentstyle=\color{gold},
+  stringstyle=\color{good},
+  breaklines=true, frame=single, rulecolor=\color{rule},
+  backgroundcolor=\color{panel}, framesep=6pt, xleftmargin=6pt, aboveskip=1em, belowskip=1em,
+}
+
+% --- header / footer ---
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\footnotesize\color{navy}Switchboard \textendash{} Quota Arbitrage}
+\fancyhead[R]{\footnotesize\color{navy}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\vspace{-2.2em}\color{ink}\bfseries Quota Arbitrage:\\[0.2em]
+\large Cost-Optimal Routing of Decomposed Tasks Across\\ Subscription, Free, and Local LLM Backends}
+\author{\normalsize Jacob Dart \\ \small\itshape J\&M AI Services \\ \small Prepared in collaboration with Claude Opus 4.8 (1M context)}
+\date{\small 2026-06-28}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+\noindent
+Work on cost-aware LLM routing assumes an API-key world in which the optimization
+target is dollars per token. We observe that a working developer's model access is
+typically \emph{not} shaped that way: it is dominated by flat-rate subscriptions
+(Claude, Grok) and free tiers (a local Ollama install, OpenRouter free models), with
+metered APIs as a minor component. Under that distribution the scarce resource is not
+money but \emph{quota} --- subscription rate limits and free-tier throughput. We
+present \textbf{Switchboard}, a routing agent that plans a request into a DAG of typed
+subtasks, routes each subtask to the cheapest backend that can satisfy a quality gate,
+and escalates only on failure, while logging every call to an append-only ledger that
+an iteration loop uses to re-tune routing over time. The system unifies API models
+(via LiteLLM) and subscription command-line agents (driven as headless subprocesses)
+behind one provider interface, and enforces a \emph{quota-first} policy with hard
+per-task tier and cascade-length ceilings. On a twelve-task benchmark run across the
+three cheapest backends, all classify/extract/format tasks cleared deterministic
+quality checks at \$0 (local and free) or \(\approx\)\$0.00001 per call (metered),
+total measured spend \$0.0001 with zero subscription tokens consumed; the iteration
+loop then promoted a free model to the head of the classify cascade automatically.
+We argue that subscription/free-tier economics, not per-token price, should frame
+routing for individual and small-team developers.
+\end{abstract}
+
+\section{Introduction}
+Large language models are increasingly accessed through a heterogeneous mix:
+pay-per-token APIs, flat-rate consumer/pro \emph{subscriptions} (which expose a model
+through an authenticated CLI or app rather than a billable API), free hosted tiers,
+and locally-run open weights. Prior routing work --- learned routers that send easy
+queries to weak models~\cite{routellm} and cascades that escalate from cheap to strong
+on demand~\cite{frugalgpt} --- optimizes a per-token cost function appropriate to the
+API-key setting. We make a simple observation with practical consequences:
+\emph{for an individual developer, the binding constraint is usually not dollars.}
+
+On the machine studied here the pool is five tiers (Table~\ref{tab:pool}), of which
+only one bills per token. The two subscriptions are flat-rate: their marginal cost is
+zero until a rate limit is hit. The free tier is likewise free but rate-limited. The
+correct objective is therefore \textbf{quota arbitrage}: spend abundant, renewable
+capacity (local compute, free tiers) on everything it can handle, and conserve scarce
+capacity (subscription quota, then metered dollars) for subtasks that demand it. The
+classical cascade and learned-router results make this safe rather than reckless: a
+quality gate proves ``clears the bar'' cheaply, and escalation is the exception.
+
+\section{System architecture}
+A request flows through six stages; only the planner is model-driven, which keeps the
+pipeline deterministic and every routing decision loggable.
+
+\begin{enumerate}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Planner} (Claude Opus, via \texttt{claude -p}) decomposes the request
+        into a DAG of subtasks, each tagged with \emph{type}, \emph{difficulty},
+        \emph{quality tier}, whether a deterministic check exists, and a hard cost
+        ceiling.
+  \item \textbf{Router} maps (type \(\times\) difficulty \(\times\) tier) to an
+        ordered, cheapest-first cascade, subject to hard ceilings (\S\ref{sec:policy}).
+  \item \textbf{Executor} runs independent subtasks concurrently, threading each
+        dependency's output into the next.
+  \item \textbf{Gate} verifies output: a deterministic check first
+        (\S\ref{sec:gate}), an LLM judge only as fallback.
+  \item \textbf{Ledger} appends one row per cascade hop (model, tokens, cost,
+        subscription quota, latency, gate verdict, escalation) to SQLite.
+  \item \textbf{Iterate} re-runs a benchmark across the pool and recomputes a
+        per-task-type routing table (\S\ref{sec:iterate}).
+\end{enumerate}
+
+\subsection{Two backend kinds behind one interface}
+API models are reached through LiteLLM~\cite{litellm}, which provides a uniform call
+surface, retries, and per-token cost. Subscriptions are \emph{not} API endpoints, so
+they are driven as headless subprocesses --- \texttt{claude -p} and \texttt{grok -p}
+in JSON mode. Both kinds implement a single \texttt{Provider.complete()} returning a
+normalized result; cost is computed from a per-token rate per backend so that
+\$0-local and paid tiers are comparable in the ledger.
+
+\begin{table}[t]\centering\small
+\caption{The model pool, cheapest-first. Only Tier 2 bills per token; the scarce
+resource differs by tier.}\label{tab:pool}
+\begin{tabular}{@{}clll@{}}
+\toprule
+\textbf{Tier} & \textbf{Backend} & \textbf{Reached via} & \textbf{Scarce resource}\\
+\midrule
+0 & Ollama (3B, 7B-coder), local & LiteLLM & none (\$0); CPU latency\\
+1 & OpenRouter \texttt{:free}    & LiteLLM & rate limits (TPM)\\
+2 & DeepSeek V4 / Flash          & LiteLLM & cheap dollars (metered floor)\\
+3 & Claude (Haiku/Sonnet/Opus)   & \texttt{claude -p} & subscription quota\\
+3 & Grok Heavy                   & \texttt{grok -p}   & subscription quota\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Routing policy}\label{sec:policy}
+The router is a deterministic rule table, overridden where the iteration loop has
+learned a better default. For each subtask it resolves an ordered cascade and applies
+two \textbf{hard ceilings} keyed to the planner's quality tier: a maximum backend tier
+(so a \emph{cheap}-tier subtask cannot reach a premium model at all) and a maximum
+cascade length (so a trivial subtask makes at most one attempt). A global
+cost/quality knob (0--10) shifts every cascade's starting point. The default bias is
+\emph{quota-first}: free and local backends lead every cascade; subscriptions and
+metered APIs appear only as escalation targets. Backends carry a
+\texttt{commercial\_safe} flag; a \texttt{-{}-commercial} mode drops personal
+subscriptions entirely, the boundary that allows a metered client deployment without
+touching a personal plan.
+
+\section{Quality gate}\label{sec:gate}
+Escalation requires a cheap, trustworthy signal that an output is inadequate. The gate
+runs \textbf{deterministic checks first}: does generated code compile, is emitted JSON
+valid (with optional required keys), does a regex match? These are near-free and
+exact. Only when no objective check exists does an \textbf{LLM judge} score the output
+on a 1--5 rubric; following the LLM-as-judge literature~\cite{judge}, the judge is a
+\emph{different} (and cheap) model than the producer, to avoid self-preference bias,
+and the pass threshold is calibrated from logged outcomes rather than trusted a
+priori. A failing gate triggers escalation to the next backend in the cascade, capped
+by the quality tier.
+
+\section{Iteration loop}\label{sec:iterate}
+On a schedule, \texttt{route eval} runs a benchmark set across the available pool,
+scores each output (deterministic check or judge), and writes the results to the
+ledger. A recompute then selects, per task type, the cheapest backend whose pass rate
+clears a threshold --- with a minimum-sample requirement and hysteresis so a noisy
+small sample cannot flip a default. The result is a materialized routing table the
+rule router reads at request time: an auto-updating, per-task-type leaderboard rather
+than a hand-tuned config or (for now) a trained classifier.
+
+\section{Results}
+We wiped the ledger and ran the benchmark's deterministic tasks (classify, extract,
+format; objective regex / valid-JSON checks) across the three cheapest backends, then
+recomputed the routing table. Table~\ref{tab:results} reports the run. All backends
+passed every task; the question was never quality but which free/cheap option to
+prefer. Total measured spend was \$0.0001 across 18 calls, with zero subscription
+tokens consumed.
+
+\begin{table}[t]\centering\small
+\caption{Benchmark run: classify / extract / format clear the gate on free and local
+backends. Cost is per call; latency is mean per call.}\label{tab:results}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Task} & \textbf{Backend} & \textbf{Pass} & \textbf{Cost/call (\$)} & \textbf{Latency (ms)}\\
+\midrule
+classify & or-free   & 100\% & 0         & 1{,}638\\
+classify & deepseek  & 100\% & 0.000008  & 1{,}095\\
+classify & ollama-3b & 100\% & 0         & 4{,}184\\
+extract  & deepseek  & 100\% & 0.000010  & 966\\
+extract  & or-free   & 100\% & 0         & 1{,}936\\
+extract  & ollama-3b & 100\% & 0         & 3{,}671\\
+format   & or-free   & 100\% & 0         & 1{,}206\\
+format   & deepseek  & 100\% & 0.000013  & 1{,}120\\
+format   & ollama-3b & 100\% & 0         & 2{,}680\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The recompute promoted \texttt{or-free} to the head of the \texttt{classify} cascade
+--- free \emph{and} faster than the local model on latency tiebreak --- keeping the
+local 3B as an offline fallback and Claude Haiku in reserve. Nothing was routed to a
+subscription because nothing needed to be. A separate two-step request (``write a
+factorial function, then explain it'') exercised the DAG: the planner produced two
+subtasks with a dependency; the code subtask ran on the local coding model and passed
+a compile gate, the explanation ran on a free model and passed the judge --- marginal
+dollar cost \$0 (the planning call draws subscription quota, not money):
+
+\begin{lstlisting}[language=bash]
+$ echo "write a factorial fn, then explain it" | route run -
+# write_factorial   -> ollama-coder (local)  gate: python-compile  PASS  $0
+# explain_factorial -> or-free (free)         gate: llm-judge        PASS  $0
+# ledger: 2 calls - $0.0000 spent - 0 subscription tokens
+\end{lstlisting}
+
+Cheap models are not infallible: in an earlier run the local 3B emitted invalid JSON
+for the format task, the deterministic check caught it (0\% pass), and the cascade
+escalated --- precisely the failure mode the gate exists to absorb.
+
+\section{Related work}
+\textbf{Cascades.} FrugalGPT~\cite{frugalgpt} introduced the try-cheap-then-escalate
+pattern with a learned scorer, reporting large cost reductions at matched quality;
+Switchboard adopts the pattern with a deterministic-first gate. \textbf{Learned
+routers.} RouteLLM~\cite{routellm} trains a binary strong/weak router from preference
+data; we defer a trained classifier until the ledger accumulates enough data, using a
+rule table plus a recomputed leaderboard in the interim. \textbf{Gateways.}
+LiteLLM~\cite{litellm} provides the unified provider surface for the API tiers but
+does not decide \emph{which} model on quality grounds, nor reach subscription CLIs.
+\textbf{LLM-as-judge.} Surveys of judge reliability~\cite{judge} motivate the
+different-model, calibrated-threshold design of the gate.
+
+\section{Limitations and future work}
+The Claude tier currently loads home-level context per \texttt{claude -p} call,
+inflating its input tokens; a clean API path would remove this. Grok's headless JSON
+does not expose token usage, so its quota accounting is approximate. The benchmark is
+small, so the learned routing table is seeded rather than trained. The code gate
+compiles but does not yet execute tests. On surfacing: because the host agent already
+has a shell, the next integration is a \emph{skill} that points it at the CLI (with
+stdin input), not an MCP server, which would merely re-wrap the CLI; a Model Context
+Protocol / HTTP surface is reserved for clients that cannot shell out, or a metered
+client offering.
+
+\begin{thebibliography}{9}
+\bibitem{frugalgpt} L.~Chen, M.~Zaharia, J.~Zou. \emph{FrugalGPT: How to Use Large
+  Language Models While Reducing Cost and Improving Performance.} arXiv:2305.05176, 2023.
+\bibitem{routellm} I.~Ong et~al. \emph{RouteLLM: Learning to Route LLMs with
+  Preference Data.} LMSYS / UC Berkeley, 2024. arXiv:2406.18665.
+\bibitem{litellm} BerriAI. \emph{LiteLLM --- Routing, Fallbacks and Cost Tracking.}
+  \url{https://docs.litellm.ai/docs/routing}, 2024--2026.
+\bibitem{openrouter} OpenRouter. \emph{API Rate Limits, Free Models, and Model
+  Catalog.} \url{https://openrouter.ai/docs}, 2026.
+\bibitem{judge} J.~Gu et~al. \emph{A Survey on LLM-as-a-Judge.} arXiv:2411.15594, 2024.
+\end{thebibliography}
+
+\end{document}
